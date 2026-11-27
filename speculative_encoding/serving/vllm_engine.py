@@ -18,8 +18,9 @@
 
 The connector reads ``STORE`` in this process, so vLLM runs with
 ``VLLM_ENABLE_V1_MULTIPROCESSING=0`` (set here unless already set). With
-``tensor_parallel_size > 1`` the workers load ``<settings.vllm_export_dir>/<name>.pt`` instead
-(full-attention tensors only), which this module does not write.
+``tensor_parallel_size > 1`` the workers run in other processes: each maps the prefix from this
+process's GPU by CUDA IPC (a CPU prefix moves to the GPU first) and copies its own K/V heads
+(attention layers only; gated-delta states are not sharded yet).
 
 ``sampling=`` (or a question dict's ``"sampling"``; ``sampling.Sampling`` or a dict) adds
 free-form sampling to ``SamplingParams``; such records take ``text`` from vLLM's detokenized

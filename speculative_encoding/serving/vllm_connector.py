@@ -31,8 +31,8 @@ from typing import Any, Callable
 # (keyed by name) instead of a file per layer, and any prefix length works. vLLM loads this module
 # by name (``kv_connector_module_path``), so producers must put prefixes into this module's
 # ``STORE``, not a copy. Run vLLM with ``VLLM_ENABLE_V1_MULTIPROCESSING=0`` so the connector's
-# worker side shares the process; with tensor parallelism > 1 each worker loads the prefix from
-# ``settings.vllm_export_dir`` and keeps its own KV heads.
+# scheduler side shares the process; with tensor parallelism > 1 each worker maps the prefix from
+# this process's GPU (CUDA IPC handles in the step's metadata) and keeps its own KV heads.
 
 # Injected prefixes by name: [layers, 2, tokens, kv_heads, head_dim] or a HybridWriter dict.
 STORE: dict[str, torch.Tensor] = {}
@@ -44,10 +44,43 @@ class InjectMetadata(KVConnectorMetadata):
     loads: list = field(default_factory=list)
     # (STORE name, tokens, block ids per group): parity reads vLLM's own cache back
     captures: list = field(default_factory=list)
+    # STORE name -> CUDA IPC handles of its tensors (tensor parallelism > 1, _share)
+    shared: dict = field(default_factory=dict)
 
 
 def _layer(name):
     return int(re.search(r"layers\.(\d+)\.", name).group(1))
+
+
+def _share(store, name):
+    """CUDA IPC handles of ``store[name]`` (a tensor or a ``HybridWriter`` dict), for tensor-
+    parallel workers in other processes. A CPU prefix moves to this process's GPU first."""
+
+    from torch.multiprocessing.reductions import reduce_tensor
+
+    def handle(tensor):
+        return reduce_tensor(tensor if tensor.is_cuda else tensor.cuda())
+
+    prefix = store[name]
+    if torch.is_tensor(prefix):
+        if not prefix.is_cuda:
+            store[name] = prefix = prefix.cuda()
+        return handle(prefix)
+    return {key: ({index: handle(value) for index, value in part.items()}
+                  if isinstance(part, dict) else part) for key, part in prefix.items()}
+
+
+def _rebuild(shared):
+    """The prefix ``_share`` described, mapped into this process (no copy)."""
+
+    def tensor(item):
+        function, args = item
+        return function(*args)
+
+    if isinstance(shared, tuple):
+        return tensor(shared)
+    return {key: ({index: tensor(value) for index, value in part.items()}
+                  if isinstance(part, dict) else part) for key, part in shared.items()}
 
 
 class TranslatedKVConnector(KVConnectorBase_V1):
@@ -112,6 +145,10 @@ class TranslatedKVConnector(KVConnectorBase_V1):
                 meta.captures.append((name, tokens, block_ids))
         self._resumed_loads(scheduler_output, meta)
         assert not self._pending, f"injected requests not scheduled: {list(self._pending)}"
+        if self._vllm_config.parallel_config.tensor_parallel_size > 1:
+            for name, *_ in meta.loads:
+                if name in STORE and name not in meta.shared:
+                    meta.shared[name] = _share(STORE, name)
         return meta
 
     def _resumed_loads(self, scheduler_output, meta):
@@ -172,6 +209,21 @@ class TranslatedKVConnector(KVConnectorBase_V1):
             states = self._static[name].kv_cache
         return states[0], states[1]
 
+    def _own_heads(self):
+        """This tensor-parallel rank's K/V heads of a full prefix (vLLM replicates K/V heads
+        when there are fewer than ranks)."""
+
+        from vllm.distributed.parallel_state import (
+            get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size)
+
+        rank, size = get_tensor_model_parallel_rank(), get_tensor_model_parallel_world_size()
+        total = self._vllm_config.model_config.get_total_num_kv_heads()
+        if total >= size:
+            per = total // size
+            return slice(rank * per, (rank + 1) * per)
+        head = rank * total // size
+        return slice(head, head + 1)
+
     def _write_kv(self, layer, kv, slots):
         """Write ``kv`` [2, tokens, kv_heads, head_dim] to cache ``slots`` (kernel block *
         kernel block size + offset) with the attention backend's own cache writer: any KV
@@ -214,9 +266,17 @@ class TranslatedKVConnector(KVConnectorBase_V1):
 
     def start_load_kv(self, forward_context, **kwargs):
         tensors = [cache for cache in self._caches.values() if torch.is_tensor(cache)]
-        for name, start, tokens, block_ids in self._get_connector_metadata().loads:
+        metadata = self._get_connector_metadata()
+        for name, start, tokens, block_ids in metadata.loads:
             device = tensors[0].device
-            if name not in STORE:  # a tensor-parallel worker: load its own heads of the export
+            heads = slice(None)
+            if name in STORE:
+                prefix = STORE[name]  # on the GPU, or on the CPU (copied one layer at a time)
+            elif name in metadata.shared:
+                # A tensor-parallel worker: map the producer's GPU tensors (CUDA IPC) and copy
+                # this rank's K/V heads from them.
+                prefix, heads = _rebuild(metadata.shared[name]), self._own_heads()
+            else:  # a tensor-parallel worker: load its own heads of the export
                 from vllm.distributed.parallel_state import (
                     get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size)
 
@@ -226,14 +286,14 @@ class TranslatedKVConnector(KVConnectorBase_V1):
                 if export_dir is None:
                     raise RuntimeError(
                         f"{name!r} is not in this worker's STORE: with tensor_parallel_size > 1 "
-                        "each worker loads <settings.vllm_export_dir>/<name>.pt, and that "
-                        "setting (environment variable PMT_VLLM_EXPORT_DIR) is unset")
-                prefix = torch.load(Path(export_dir) / f"{name}.pt")
-                heads = prefix.shape[3] // size
+                        "the prefix must be on the GPU in the producer's STORE (shared by CUDA "
+                        "IPC), or each worker loads <settings.vllm_export_dir>/<name>.pt (set "
+                        "PMT_VLLM_EXPORT_DIR)")
+                full = torch.load(Path(export_dir) / f"{name}.pt")
+                per = full.shape[3] // size
                 STORE.clear()  # one row at a time per worker
-                own = prefix[:, :, :, rank * heads : (rank + 1) * heads]
-                STORE[name] = own.contiguous().to(device)
-            prefix = STORE[name]  # on the GPU, or on the CPU (copied one layer at a time)
+                own = full[:, :, :, rank * per : (rank + 1) * per]
+                STORE[name] = prefix = own.contiguous().to(device)
             slots_by_key = {}
 
             def slots_for(layer, first):
@@ -248,7 +308,7 @@ class TranslatedKVConnector(KVConnectorBase_V1):
             if torch.is_tensor(prefix):
                 for layer in self._caches:
                     positions, slots, whole = slots_for(layer, start)
-                    kv = prefix[layer, :, start:tokens].to(device, non_blocking=True)
+                    kv = prefix[layer, :, start:tokens, heads].to(device, non_blocking=True)
                     self._write_kv(layer, kv if whole else kv[:, positions - start], slots)
                 continue
             assert prefix["tokens"] == tokens, (name, prefix["tokens"], tokens)
@@ -257,10 +317,13 @@ class TranslatedKVConnector(KVConnectorBase_V1):
                     held = prefix["kv_first"][layer]
                     first = max(start, held)
                     positions, slots, whole = slots_for(layer, first)
-                    kv = prefix["kv"][layer].to(device, non_blocking=True)
+                    kv = prefix["kv"][layer][:, :, heads].to(device, non_blocking=True)
                     kv = kv[:, first - held:] if whole else kv[:, positions - held]
                     self._write_kv(layer, kv, slots)
                 elif layer in prefix["ssm"]:
+                    if heads != slice(None):
+                        raise NotImplementedError(
+                            "gated-delta states with tensor_parallel_size > 1")
                     # One state block per request (no prefix caching for gated-delta targets).
                     # vLLM keeps the last kernel - 1 conv inputs as (dim, state) or (state, dim)
                     # and the recurrent state as [v_heads, v_dim, k_dim].
